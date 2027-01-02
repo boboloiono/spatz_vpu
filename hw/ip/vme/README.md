@@ -100,6 +100,58 @@ The first standalone IP used 86,530 bits of RTL state. At the end of the
 storage study below, the packed configuration used 82,991 bits (4.09%
 less) and implicit K rows used 84,015 bits (2.91% less).
 
+### Integrated setup and hold at 0.95 GHz
+
+The full VME build at `0aa77f2` uses the original FMA and SDOTP sources
+from `4958719`, four MAC stages, TE16, CE8 and 32-bit accumulator words.
+Run in an empty directory with sv2v, Yosys 0.35, OpenSTA and OpenROAD.
+Use absolute paths to the IP, Bender dependencies, Nangate45 typical
+Liberty file and the directory containing the technology and cell LEFs.
+
+```sh
+VME_TOP=vme FLOW=timing "$VME_IP/synth/run.sh" "$CHECKOUTS" "$NANGATE45_LIB"
+VME_LEAF_LOADS=1 VME_SPLIT_BRANCHES=1 VME_SIZE_CONTROL=1 \
+  VME_ENDPOINT_REPORT=1 VME_ARITH_REPORT=1 \
+  "$VME_IP/synth/repair.sh" "$NANGATE45_LEF"
+python3 "$VME_IP/synth/setup_groups.py"
+```
+
+The timing recipe counts child input loads when building buffer trees.
+Five copies of top-level AOI211 gates split large groups of buffer roots.
+Two OR gates are resized on the accumulator clock-enable path. The flow
+keeps all arithmetic paths timed. The pre-placement model uses a 1.05263 ns
+ideal clock, 0.1 ns I/O delays and 5 fF output loads.
+
+| Integrated VME | Before branch splitting and control sizing | After |
+| --- | ---: | ---: |
+| Area (µm²) | 1,368,899 | 1,368,913 |
+| VRF write data setup (ns) | −0.0297 | +0.0137 |
+| Accumulator clock gate setup (ns) | −0.0088 | +0.0022 |
+| Non-arithmetic failing endpoints | 235 | 0 |
+| Full setup WNS (ns) | −3.3634 | −3.3634 |
+| Full setup TNS (ns) | −27,512.4141 | −27,510.7188 |
+| Worst hold slack (ns) | +0.0678 | +0.0678 |
+
+The worst Tile LSU data setup slack is +0.0046 ns. The remaining 16,256
+failing endpoints comprise 6,144 FMA registers, 8,064 SDOTP registers and
+2,048 shared result registers. Endpoint names alone do not determine
+whether a path stays inside a module. The worst path starts at SDOTP
+`mid_pipe_final_sign_q`, reaches the last SDOTP gate at 4.3192 ns and
+crosses a 0.0563 ns selection mux to the PE's shared `word_result`
+register. The required arrival time is 1.0121 ns.
+
+The complete engine misses setup at 0.95 GHz. Reset fanout and one
+maximum capacitance violation also remain. These estimates exclude clock
+skew and routed parasitics. The low-phase latches borrow time.
+
+| Path in the integrated netlist | Worst setup slack (ns) |
+| --- | ---: |
+| FMA register to FMA register | −1.7891 |
+| SDOTP register to SDOTP register | −2.3549 |
+| Format tag through the shared product to FMA | −2.2842 |
+| Format tag through the shared product to SDOTP | −2.4673 |
+| SDOTP to the shared result register | −3.3634 |
+
 ### Full VME mapped estimates
 
 The packed configuration uses 16×16 tiles, an 8×8 compute array, four
@@ -370,15 +422,37 @@ AXI, cache, and virtual-memory protocols remain in the host-side adapter.
 `compute_array.sv` steers bank accesses. Each PE keeps one zero flag per
 32-bit word in `local_accumulator.sv`. In the default configuration each PE
 holds 16 words. The mover and tile LSU each select one of eight aligned
-word pairs using a three-bit group address. Port 0 accesses the even word
+word pairs using a one-hot group select. Port 0 accesses the even word
 and port 1 the odd word. The FPU retains separate read and write addresses.
-The LSU transfers a row prefix starting at column zero or one column
-element per beat. A single decoder maps column zero to the base physical
-row and column. Each group of four logical columns then uses the same
-mapping within its own group of physical columns. TEW8 packs all four
-elements into one word. TEW16 packs two elements per word in adjacent
-rows of one physical column. TEW32 uses four words in one physical row.
-Reads and writes share a byte mask for partial rows and single elements.
+The controller grants at most one writer per physical word. A simulation
+assertion checks this invariant for the MAC, mover and tile LSU. The three
+clients can write different words concurrently. Low-phase input latches
+hold the write payloads and selects while the gated high-phase byte
+latches update. Storage uses inverted data internally. Reads restore the
+original polarity. A first partial write after clear relies on zero-filled
+inactive bytes and updates the entire word.
+
+### Tile LSU column stores
+
+VTSE gathers a column through the existing accumulator LSU ports. Each
+PE row selects a group of four physical columns. The byte and halfword
+permutations match the mover, with independent read data and control.
+A direction bit distinguishes column zero from a row starting at zero.
+The LSU predecodes the bank at dispatch. A TEW32 column longer than eight
+elements advances to the upper bank only after the first read handshake.
+The memory strobes protect bytes outside the requested prefix.
+
+| Full 16-element column | Accumulator read beats | VTSE latency (cycles) | Serial baseline (cycles) |
+| --- | ---: | ---: | ---: |
+| TEW8 | 1 | 5 | 20 |
+| TEW16 | 1 | 5 | 20 |
+| TEW32 | 2 | 6 | 20 |
+
+Latency runs from command acceptance to response in the standalone VME
+test with aligned column zero, eight always-ready ports and one-cycle
+memory responses. Gather and memory issue are sequential. Empty slices
+skip gather. Row prefixes still use one beat. VTLE writes a column one
+element at a time.
 
 The mover crosses the compute-array boundary with request metadata and one VRF word.
 Mover and tile-LSU writes decode directly into bank-local enables, so partial
@@ -453,7 +527,7 @@ One MAC read enable requests both ports. Port 0 reads VS2 (rows) and
 port 1 reads VS1 (columns). Both responses must be valid in the same cycle.
 The mover reads on port 2 for vector-to-tile (`v2t_`) and writes on port 3
 for tile-to-vector (`t2v_`). The tile LSU transfers a row or column slice.
-A column transfer walks the accumulator one row at a time. The compute array owns accumulator
+Column stores gather up to eight words per beat. The compute array owns accumulator
 addressing and forwarding. The controller checks overlaps in TEW8 slices
 until the final writeback, including after a host instruction ID is released.
 An empty MAC can complete in the same cycle as an older MAC writes back.

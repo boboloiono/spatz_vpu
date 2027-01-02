@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: SHL-0.51
+read_liberty -lib ng.lib
+read_verilog -sv -defer gate.v array.v
+hierarchy -check -top tile_lsu
+synth -flatten -noabc -top tile_lsu
+techmap -map fa.v -map +/techmap.v
+opt -fast
+techmap -map map.v
+dfflibmap -liberty ng.lib
+abc -liberty ng.lib -D 1053 tile_lsu
+clean
+stat -liberty ng.lib
+write_verilog -noattr -noexpr array-map.v

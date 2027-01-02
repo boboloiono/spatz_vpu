@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: SHL-0.51
+read_liberty -lib ng.lib
+read_verilog -sv -defer gate.v array.v
+hierarchy -check -top compute_array -chparam EnableFMA32 1 -chparam FullWordMacOnly 1
+setattr -mod -set keep_hierarchy 1 ope_product *local_accumulator *ope_fma *ope_sdotp_multi tc_clk_gating
+synth -flatten -noabc -top compute_array
+extract_fa ope_product *ope_fma *ope_sdotp_multi
+techmap -map fa.v -map +/techmap.v
+opt -fast
+techmap -map map.v
+dfflibmap -liberty ng.lib
+abc -liberty ng.lib -D 1053 compute_array
+abc -liberty ng.lib -D 1053 -script +strash;ifraig;scorr;dc2;&get,-n;&dch,-f;&nf,-a;&put ope_product *local_accumulator
+abc -liberty ng.lib -D 1053 -script +strash;dc2;map,-D,1053 *ope_fma *ope_sdotp_multi
+clean
+stat -liberty ng.lib
+write_verilog -noattr -noexpr array-map.v
