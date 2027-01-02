@@ -118,5 +118,11 @@ if os.environ.get("VME_SPLIT_BRANCHES") == "1":
     from branches import split_branches
     print("Replicated control cells:", split_branches(design["modules"]["vme"]))
 
+if os.environ.get("VME_PRIVATE_MAC") == "1" and "vme" in design["modules"]:
+    from branches import balance_control
+    for name, module in design["modules"].items():
+        if name == "vme" or name.endswith("local_accumulator"):
+            balance_control(module, name == "vme")
+
 with open(sys.argv[2], 'w') as out:
     json.dump(design, out)

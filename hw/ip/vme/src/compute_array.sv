@@ -134,7 +134,11 @@ module compute_array
   tile_word_t tile_write_data, tile_read_data;
   logic [VME_TILE_WORD_BYTES-1:0] tile_byte_enable;
 
+`ifdef VME_PRIVATE_MAC
+  localparam bit SharedProduct = 1'b0;
+`else
   localparam bit SharedProduct = EnableFMA32 && NumPipeRegs == 4;
+`endif
   localparam int unsigned SelectStage = NumPipeRegs - (SharedProduct ? 2 : 1);
 
   // One logical control branch per PE row. Physical fanout depends on mapping.
@@ -750,7 +754,11 @@ module compute_array
   // Distributed pipelines of two or more arithmetic stages start with
   // an input register. Share its multiplicands along each row and column.
   // Each format keeps its own clock and each PE keeps its local addend.
+`ifdef VME_PRIVATE_MAC
+  localparam bit SharedInputStage = 1'b0;
+`else
   localparam bit SharedInputStage = NumPipeRegs >= 3 && NumPipeRegs <= 6;
+`endif
   typedef logic [ComputeEdge-1:0][AccWordWidth-1:0] operand_vec_t;
   operand_vec_t fma16_x, fma16_w, fma32_x, fma32_w, sdotp_x, sdotp_w;
   if (SharedInputStage) begin : gen_shared_inputs

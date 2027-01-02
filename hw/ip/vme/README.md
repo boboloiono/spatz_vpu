@@ -100,6 +100,43 @@ The first standalone IP used 86,530 bits of RTL state. At the end of the
 storage study below, the packed configuration used 82,991 bits (4.09%
 less) and implicit K rows used 84,015 bits (2.91% less).
 
+### Optional private MAC timing configuration
+
+Define `VME_PRIVATE_MAC` for RTL elaboration to use the existing input,
+product and output stages of each arithmetic unit. This keeps the four
+pipeline stages and accepts one spatial beat per cycle. The shared
+configuration remains the default. The private configuration increases
+mapped area by 15.2% and removes the combinational shared product and
+result selection from the arithmetic register boundaries.
+
+For a separate build, export `VME_PRIVATE_MAC=1` before running **both**
+commands in the integrated timing recipe above. The Nangate45 mapping
+also buffers the clean queue selector, decomposes loaded OAI33 gates in
+the controller and factors the late LSU enable out of the accumulator
+clock gate logic. No arithmetic paths are excluded from STA.
+
+| Private MAC at 0.95 GHz | Slack (ns) |
+| --- | ---: |
+| Scoreboard waiting bits | +0.0323 |
+| Tile LSU data | +0.0699 |
+| VRF write data | +0.0028 |
+| Accumulator byte clock enables | +0.0145 |
+| External registers to arithmetic registers | +0.8553 |
+| Arithmetic registers to external registers | +0.8110 |
+| FP32 FMA internal | −2.0230 |
+| Widening SDOTP internal | −3.2694 |
+| Worst hold | +0.0678 |
+
+The private build occupies 1,577,594 µm². All 19,520 negative setup
+endpoints are inside FMA (8,192) or SDOTP (11,328). Overall WNS remains
+−3.2694 ns and TNS is −30,795.4004 ns. The reset fanout of 35,809
+exceeds 24, and the worst capacitance exceeds its limit by 29.92 fF.
+These are pre-placement estimates with an ideal clock.
+
+The mixed-format simulation checked 77,711 active PE results over
+1,803 valid beats. The nine cluster regressions passed. TQ64 T256
+FlashAttention took 70,457 cycles and point projection took 882 cycles.
+
 ### Integrated setup and hold at 0.95 GHz
 
 The full VME build at `0aa77f2` uses the original FMA and SDOTP sources

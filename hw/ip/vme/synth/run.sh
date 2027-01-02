@@ -25,7 +25,9 @@ case "$top" in
   *) echo "Unsupported VME_TOP: $top" >&2; exit 1 ;;
 esac
 printf '%s\n' "$top" > design.top
-sv2v -DVERILATOR --top="$top" -DSYNTHESIS "-I$common/../include" \
+defines=()
+if [[ ${VME_PRIVATE_MAC:-0} == 1 ]]; then defines+=(-DVME_PRIVATE_MAC); fi
+sv2v "${defines[@]}" -DVERILATOR --top="$top" -DSYNTHESIS "-I$common/../include" \
   "$common/cf_math_pkg.sv" "$fpnew/fpnew_pkg.sv" "$tech/rtl/tc_clk.sv" \
   "$common"/{lzc,rr_arb_tree,spill_register,spill_register_flushable,stream_arbiter,stream_arbiter_flushable,stream_fifo,fifo_v3}.sv \
   "$fpnew"/{fpnew_classifier,fpnew_rounding}.sv "$src/vme_pkg.sv" "$src"/ope/*.sv \
