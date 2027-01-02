@@ -22,6 +22,9 @@ report_design_area
 repair_design
 if {$top eq "vme" && [info exists ::env(VME_SIZE_CONTROL)] && $::env(VME_SIZE_CONTROL) eq "1"} {
   source [file join $::env(VME_SYNTH_DIR) size_control.tcl]
+  if {[info exists ::env(VME_BUFFER_RESET)] && $::env(VME_BUFFER_RESET) eq "1"} {
+    source [file join $::env(VME_SYNTH_DIR) repair_loads.tcl]
+  }
 }
 set_wire_rc -signal -layer metal3
 report_design_area
@@ -48,6 +51,7 @@ if {$top eq "vme" && [info exists ::env(VME_ARITH_REPORT)] && $::env(VME_ARITH_R
   source [file join $::env(VME_SYNTH_DIR) arithmetic_paths.tcl]
 }
 report_check_types -max_fanout -max_capacitance -max_slew
+report_check_types -violators -max_fanout -max_capacitance -max_slew > electrical.rpt
 if {[info exists ::env(VME_ENDPOINT_REPORT)]} {
   report_checks -path_delay max -group_count 150000 -slack_max 0 -format end -digits 4 > violations.rpt
 }

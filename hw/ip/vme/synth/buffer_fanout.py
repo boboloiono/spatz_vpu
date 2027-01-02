@@ -31,8 +31,12 @@ def distribute(name):
         return
     loads = collections.defaultdict(list)
     clocks = set()
+    weak = set()
     for cell in module['cells'].values():
         kind = cell['type']
+        # Reserve drive margin for stacked NOR pull-ups in the reset-buffered flow.
+        if buffer_reset and kind in ('NOR3_X1', 'NOR4_X1'):
+            weak.update(cell['connections']['ZN'])
         if leaf_loads and kind in design['modules']:
             distribute(kind)
         for pin, bits in cell['connections'].items():
@@ -86,8 +90,8 @@ def distribute(name):
                 uniform(net, sinks)
             continue
         total = sum(item[2] for item in sinks)
-        if total > threshold:
-            while total > branch_size:
+        if total > (threshold // 2 if net in weak else threshold):
+            while total > (branch_size // 2 if net in weak else branch_size):
                 branches = []
                 group = []
                 size = 0

@@ -100,6 +100,23 @@ The first standalone IP used 86,530 bits of RTL state. At the end of the
 storage study below, the packed configuration used 82,991 bits (4.09%
 less) and implicit K rows used 84,015 bits (2.91% less).
 
+### Electrical repair before placement
+
+For the integrated Nangate45 recipe, export `VME_BUFFER_RESET=1` before
+`repair.sh` together with leaf-load accounting, branch splitting and control
+sizing. This builds a reset tree, reduces the load on weak NOR outputs and
+isolates overloaded control gates with buffers. The input reset drives two
+buffer roots in each configuration. Reset remains excluded from data timing.
+The flow writes the remaining electrical violations to `electrical.rpt`.
+
+| Four-stage MAC | Area (µm²) | Max fanout | Cap margin (fF) | Setup WNS (ns) | Hold slack (ns) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shared | 1,369,249 | 24 | 1.43 | −3.3634 | +0.0678 |
+| Private | 1,582,434 | 24 | 0.95 | −3.2694 | +0.0678 |
+
+Both configurations meet the pre-placement fanout, capacitance and slew
+limits. The following baseline tables use the original unbuffered reset.
+
 ### Optional private MAC timing configuration
 
 Define `VME_PRIVATE_MAC` for RTL elaboration to use the existing input,
