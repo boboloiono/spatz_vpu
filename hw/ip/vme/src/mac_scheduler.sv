@@ -34,11 +34,7 @@ module mac_scheduler
 
   input  logic                                              tile_read_valid_i,
   input  mt_t                                               tile_read_idx_i,
-  input  logic [VME_NR_LOGICAL_TILES-1:0][BeatsPerTile-1:0] pipe_tile_busy_i,
-  input  logic                                              pipe_result_valid_i,
-  input  mt_t                                               pipe_result_tile_i,
-  input  logic [((BeatsPerTile > 1) ? $clog2(BeatsPerTile) : 1)-1:0]
-         pipe_result_beat_i,
+  input  logic                                              tile_hazard_i,
 
   output logic                                              fire_o,
   input  vrf_data_t [1:0]                                   vrf_rdata_i,
@@ -95,7 +91,7 @@ module mac_scheduler
   logic current_empty, exec_valid;
   logic has_more_spatial, has_more_reductions, has_more_beats;
   logic operand_fire, operands_valid;
-  logic result_match, tile_hazard, implicit_sdotp;
+  logic implicit_sdotp;
   logic reuse_k_rows, replay, prefetch, take_k0;
 
   logic [EdgeBeatWidth-1:0] row_beat, col_beat;
@@ -136,14 +132,10 @@ module mac_scheduler
     end
   end
 
-  assign result_match = pipe_result_valid_i &&
-                        (pipe_result_tile_i == current_q.op.tile) &&
-                        (pipe_result_beat_i == tile_beat_q);
-  assign tile_hazard = pipe_tile_busy_i[current_q.op.tile][tile_beat_q] && !result_match;
   assign current_empty = (current_q.op.tm == tile_count_t'(0)) ||
                          (current_q.op.tn == tile_count_t'(0)) ||
                          (current_q.op.tk == 3'd0);
-  assign exec_valid = current_q.valid && !current_empty && !tile_hazard &&
+  assign exec_valid = current_q.valid && !current_empty && !tile_hazard_i &&
                       !(tile_read_valid_i && tile_read_idx_i == current_q.op.tile);
 
   assign use_sdotp_o = current_q.op.sew != current_q.op.tew;

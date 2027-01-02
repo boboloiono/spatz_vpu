@@ -65,8 +65,10 @@ module vme
   move_req_t move_req;
   slice_t t2v_slice, v2t_slice;
   instruction_id_t t2v_id, v2t_id;
-  tile_count_t mover_start, mover_elems;
-  logic mover_second;
+  tile_count_t t2v_start, t2v_elems;
+  tile_count_t v2t_start, v2t_elems;
+  logic t2v_second;
+  logic v2t_capture, v2t_read_second;
   lsu_req_t tile_req;
   logic mac_req_valid, mac_req_ready;
   logic t2v_accept, v2t_accept;
@@ -88,9 +90,7 @@ module vme
   logic mac_result_valid;
   logic mac_result_completion;
   instruction_id_t mac_result_id;
-  mt_t mac_result_tile;
-  logic [TileBeatWidth-1:0] mac_result_beat;
-  logic [VME_NR_LOGICAL_TILES-1:0][BeatsPerTile-1:0] mac_pipe_tile_busy;
+  logic mac_tile_hazard;
   logic mac_pipe_busy;
 
   // Tile -> VRF move.
@@ -114,8 +114,9 @@ module vme
   logic tile_cmd_rsp_valid, tile_cmd_rsp_ready;
   logic tile_wvalid, tile_wready;
   tile_write_req_t tile_w_req;
-  logic tile_rvalid, tile_rready;
+  logic tile_rvalid, tile_rready, tile_column;
   tile_read_req_t tile_r_req;
+  logic [VME_NR_LOGICAL_TILES/2-1:0] tile_group;
   tile_word_t tile_rdata;
 
   logic [ComputeEdge-1:0][AccWordWidth-1:0] mac_x_operand, mac_w_operand;
@@ -207,10 +208,7 @@ module vme
     .w_operand_o         (mac_w_operand),
     .tile_read_valid_i   (tile_rvalid),
     .tile_read_idx_i     (tile_r_req.idx),
-    .pipe_tile_busy_i    (mac_pipe_tile_busy),
-    .pipe_result_valid_i (mac_result_valid),
-    .pipe_result_tile_i  (mac_result_tile),
-    .pipe_result_beat_i  (mac_result_beat),
+    .tile_hazard_i       (mac_tile_hazard),
     .fire_o              (mac_fire),
     .last_beat_o         (mac_last_beat),
     .empty_complete_o    (mac_empty_complete),
@@ -234,9 +232,13 @@ module vme
     .clk_i,
     .rst_ni,
     .req_i              (move_req),
-    .start_o            (mover_start),
-    .elems_o            (mover_elems),
-    .second_o           (mover_second),
+    .t2v_start_o        (t2v_start),
+    .v2t_start_o        (v2t_start),
+    .t2v_elems_o        (t2v_elems),
+    .v2t_elems_o        (v2t_elems),
+    .t2v_second_o       (t2v_second),
+    .v2t_capture_o      (v2t_capture),
+    .v2t_read_second_o  (v2t_read_second),
     .t2v_accept_i       (t2v_accept),
     .t2v_commit_ready_i (t2v_commit_ready),
     .t2v_id_o           (t2v_id),
@@ -260,10 +262,6 @@ module vme
     .v2t_data_pending_o (v2t_data_pending),
     .v2t_acc_wdata_o    (v2t_vrf_data)
   );
-
-  for (genvar tile = 0; tile < VME_NR_LOGICAL_TILES; tile++) begin : gen_pipe_tiles
-    assign pipe_tiles[tile] = |mac_pipe_tile_busy[tile];
-  end
 
   // MAC reads use ports 0/1. Mover reads on port 2 and writes on port 3.
   assign vrf_id_o = {t2v_id, v2t_id, mac_vrf_id, mac_vrf_id};
@@ -299,6 +297,8 @@ module vme
     .tile_wready_i        (tile_wready),
     .tile_rvalid_o        (tile_rvalid),
     .tile_r_req_o         (tile_r_req),
+    .tile_column_o        (tile_column),
+    .tile_group_o         (tile_group),
     .tile_rdata_i         (tile_rdata),
     .tile_rready_i        (tile_rready)
   );
@@ -332,10 +332,17 @@ module vme
     .w_operand_i          (mac_w_operand),
     .row_active_i         (mac_row_active),
     .col_active_i         (mac_col_active),
-    .mover_slice_i        (t2v_busy ? t2v_slice : v2t_slice),
-    .mover_start_i        (mover_start),
-    .mover_elems_i        (mover_elems),
-    .mover_second_i       (mover_second),
+    .t2v_slice_i          (t2v_slice),
+    .v2t_slice_i          (v2t_slice),
+    .t2v_accept_i         (t2v_accept),
+    .t2v_next_i           (move_req.slice),
+    .t2v_start_i          (t2v_start),
+    .v2t_start_i          (v2t_start),
+    .t2v_elems_i          (t2v_elems),
+    .v2t_elems_i          (v2t_elems),
+    .t2v_second_i         (t2v_second),
+    .v2t_capture_i        (v2t_capture),
+    .v2t_read_second_i    (v2t_read_second),
     .t2v_busy_i           (t2v_busy),
     .t2v_data_o           (vrf_wdata_o),
     .t2v_be_o             (vrf_wbe_o),
@@ -343,21 +350,22 @@ module vme
     .v2t_data_i           (v2t_vrf_data),
     .clear_tiles_i        (clear_tiles),
     .tile_wvalid_i        (tile_wvalid),
-    .tile_w_req_i         (tile_w_req),
+    .tile_wdata_i         (tile_w_req.data),
     .tile_w_blocked_i     (tile_write_blocked),
     .tile_wready_o        (tile_wready),
     .tile_rvalid_i        (tile_rvalid),
-    .tile_r_req_i         (tile_r_req),
+    .tile_req_i           (tile_r_req),
+    .tile_column_i        (tile_column),
+    .tile_group_i         (tile_group),
     .tile_r_blocked_i     (tile_read_blocked),
     .tile_rready_o        (tile_rready),
     .tile_rdata_o         (tile_rdata),
-    .pipe_tile_busy_o     (mac_pipe_tile_busy),
+    .pipe_tiles_o         (pipe_tiles),
+    .tile_hazard_o        (mac_tile_hazard),
     .pipe_busy_o          (mac_pipe_busy),
     .result_valid_o       (mac_result_valid),
     .result_completion_o  (mac_result_completion),
-    .result_id_o          (mac_result_id),
-    .result_tile_o        (mac_result_tile),
-    .result_beat_o        (mac_result_beat)
+    .result_id_o          (mac_result_id)
   );
 `ifndef SYNTHESIS
   always_ff @(posedge clk_i) begin : check_tile_rw_exclusive

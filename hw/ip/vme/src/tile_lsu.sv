@@ -38,7 +38,9 @@ module tile_lsu
   output tile_write_req_t                tile_w_req_o,
   input  logic                           tile_wready_i,
   output logic                           tile_rvalid_o,
+  output logic                           tile_column_o,
   output tile_read_req_t                 tile_r_req_o,
+  output logic [VME_NR_LOGICAL_TILES/2-1:0] tile_group_o,
   input  tile_word_t                     tile_rdata_i,
   input  logic                           tile_rready_i
 );
@@ -68,7 +70,7 @@ module tile_lsu
   state_e state_d, state_q;
   lsu_req_t req_d, req_q;
   tile_word_t data_d, data_q;
-  // A column slice visits one accumulator row at a time.
+  // Loads commit one element per row. Stores gather up to eight words per beat.
   tile_dim_t row_idx_d, row_idx_q;
   byte_count_t bytes;
   group_t group_d, group_q;
@@ -81,8 +83,24 @@ module tile_lsu
   tile_word_t load_data;
   logic [TileBytes-1:0] valid_bytes, load_enable;
   logic more_groups;
+  logic [MaxChunks-1:0] chunk_active;
+  // The byte range is contiguous and starts inside chunk zero. Decode
+  // the touched words at dispatch so completion bypasses the byte shifter.
+  always_ff @(posedge clk_i) begin
+    if (req_valid_i && req_ready_o) begin
+      for (int c = 0; c < MaxChunks; c++)
+        chunk_active[c] <= req_i.elems != 0 &&
+            ((int'(req_i.elems) << req_i.slice.tew) +
+             int'(req_i.addr[MemByteOffW-1:0]) > c * MemDataBytes);
+    end
+  end
 
-  assign bytes = byte_count_t'(req_q.elems) << req_q.slice.tew;
+  // Capture the byte count with the command. It stays constant through
+  // every memory group, including retries and delayed responses.
+  always_ff @(posedge clk_i) begin
+    if (req_valid_i && req_ready_o)
+      bytes <= byte_count_t'(req_i.elems) << req_i.slice.tew;
+  end
   assign head_offset = req_q.addr[MemByteOffW-1:0];
   assign base_aligned = (req_q.addr >> MemByteOffW) << MemByteOffW;
 
@@ -105,10 +123,10 @@ module tile_lsu
     for (int unsigned chunk = 0; chunk < MaxChunks; chunk++) begin
       int unsigned port;
       port = chunk % NrMemPorts;
-      if (chunk / NrMemPorts > group_q && (|byte_enable[chunk]))
+      if (chunk / NrMemPorts > group_q && chunk_active[chunk])
         more_groups = 1'b1;
       if (state_q == MemoryRequest && chunk / NrMemPorts == group_q &&
-          (|byte_enable[chunk])) begin
+          chunk_active[chunk]) begin
         active_ports[port] = 1'b1;
         mem_req_valid_o[port] = !accepted_q[port];
         mem_req_o[port].addr = base_aligned + mem_addr_t'(chunk * MemDataBytes);
@@ -137,8 +155,28 @@ module tile_lsu
     end
   end
 
+  // Columns start in the lower bank for TEW32. Narrow views select
+  // the bank with the tile ID and never cross the bank boundary.
+  logic first_upper, advance_bank, second_beat_needed;
+  assign first_upper = req_i.slice.tew == EW_32 ?
+      req_i.slice.is_row && req_i.slice.index[3] : req_i.slice.tile_id[1];
+  assign tile_column_o = !req_q.slice.is_row;
+  assign second_beat_needed = tile_column_o && req_q.slice.tew == EW_32 &&
+                              req_q.elems > 8 && !row_idx_q[3];
+  assign advance_bank = second_beat_needed &&
+      ((tile_rvalid_o && tile_rready_i) ||
+       (tile_wvalid_o && tile_wready_i && row_idx_q == 7));
+
+  always_ff @(posedge clk_i) begin
+    if (req_valid_i && req_ready_o) begin
+      for (int g = 0; g < VME_NR_LOGICAL_TILES / 2; g++)
+        tile_group_o[g] <= {req_i.slice.tile_id[3:2], first_upper} == g;
+    end else if (advance_bank) begin
+      tile_group_o <= tile_group_o << 1;
+    end
+  end
+
   always_comb begin : tile_requests
-    tile_rvalid_o = 1'b0;
     tile_r_req_o = '0;
     tile_r_req_o.idx = req_q.slice.tile_id;
     tile_r_req_o.tew = req_q.slice.tew;
@@ -165,22 +203,20 @@ module tile_lsu
       endcase
     end
 
-    if (req_valid_i && req_ready_o &&
-        !req_i.load && req_i.elems != 0) begin
-      tile_rvalid_o = 1'b1;
-      tile_r_req_o.idx = req_i.slice.tile_id;
-      tile_r_req_o.tew = req_i.slice.tew;
-      tile_r_req_o.row = req_i.slice.is_row ?
-                         req_i.slice.index : tile_dim_t'(0);
-      tile_r_req_o.col = req_i.slice.is_row ?
-                         tile_dim_t'(0) : req_i.slice.index;
-      tile_r_req_o.elems = req_i.slice.is_row ? req_i.elems : tile_count_t'(1);
-    end else if ((state_q == Gather) && !req_q.load) begin
-      tile_rvalid_o = 1'b1;
-    end
+    tile_rvalid_o = state_q == Gather;
     if ((state_q == Commit) && req_q.load)
       tile_wvalid_o = 1'b1;
   end
+
+  // The array shares one address decoder between gather and commit.
+  // synthesis translate_off
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && tile_wvalid_o)
+      assert (!tile_rvalid_o && tile_r_req_o == {tile_w_req_o.idx, tile_w_req_o.row,
+              tile_w_req_o.col, tile_w_req_o.elems, tile_w_req_o.tew})
+        else $fatal(1, "[tile_lsu] Conflicting accumulator coordinates");
+  end
+  // synthesis translate_on
 
   assign req_ready_o = state_q == Idle;
 
@@ -211,23 +247,21 @@ module tile_lsu
         state_d = req_i.load ? MemoryRequest : Gather;
     end
 
-    // A store can consume its first tile beat on the dispatch cycle.
+    // The column selector returns eight words in the low half. The
+    // memory strobes mask unused bytes of a short or unaligned slice.
     if (tile_rvalid_o && tile_rready_i) begin
-      if (req_d.slice.is_row) begin
+      if (req_q.slice.is_row)
         data_d = tile_rdata_i;
+      else if (row_idx_q[3])
+        data_d[511:256] = tile_rdata_i[255:0];
+      else
+        data_d[255:0] = tile_rdata_i[255:0];
+
+      if (second_beat_needed)
+        row_idx_d = tile_dim_t'(8);
+      else begin
+        row_idx_d = '0;
         state_d = MemoryRequest;
-      end else begin
-        unique case (req_d.slice.tew)
-          EW_8:    data_d[tile_r_req_o.row*8 +: 8] = tile_rdata_i[7:0];
-          EW_16:   data_d[tile_r_req_o.row*16 +: 16] = tile_rdata_i[15:0];
-          default: data_d[tile_r_req_o.row*32 +: 32] = tile_rdata_i[31:0];
-        endcase
-        if (tile_count_t'(tile_r_req_o.row) + 1'b1 >= req_d.elems) begin
-          row_idx_d = '0;
-          state_d = MemoryRequest;
-        end else begin
-          row_idx_d = tile_r_req_o.row + 1'b1;
-        end
       end
     end
 
@@ -242,7 +276,9 @@ module tile_lsu
             if (load_enable[b])
               data_d[(b << 3) +: 8] = load_data[(b << 3) +: 8];
         end
-        if ((accepted_d == active_ports) && (pending_d == '0)) begin
+        // A new grant always sets a pending bit. Only previously accepted
+        // requests can finish this cycle, including the last response.
+        if ((accepted_q == active_ports) && !(|(pending_q & ~mem_rsp_valid_i))) begin
           if (more_groups) begin
             group_d = group_q + 1'b1;
             accepted_d = '0;

@@ -154,8 +154,8 @@ module tb_vme;
     cmd.op_vme.tss.tile_id = tile;
     cmd.op_vme.tss.is_row = is_row;
     cmd.op_vme.tew = tew;
-    cmd.op_vme.tm = VME_TILE_EDGE;
-    cmd.op_vme.tn = cols;
+    cmd.op_vme.tm = is_row ? VME_TILE_EDGE : cols;
+    cmd.op_vme.tn = is_row ? cols : VME_TILE_EDGE;
     issue(cmd);
   endtask
 
@@ -201,7 +201,11 @@ module tb_vme;
     end
   endtask
 
-  // A column transfer uses the low element of each LSU beat. Read each
+  int unsigned gather_beats;
+  always @(posedge clk)
+    if (i_dut.tile_rvalid && i_dut.tile_rready) gather_beats++;
+
+  // Load a column one element at a time, then read each
   // row independently to catch misrouted writes and damaged neighbors.
   task automatic check_lsu_columns(input vew_e tew);
     tile_word_t pattern, expected;
@@ -221,10 +225,20 @@ module tb_vme;
           expected[(c*bytes + b)*8 +: 8] = pattern[(r*bytes + b)*8 +: 8];
         read_and_check_tile_row(12, tew, expected, tile_dim_t'(r));
       end
-      memory = '0;
-      transfer(12, tew, 1'b0, VME_TILE_EDGE, tile_dim_t'(c), 1'b0);
-      if (memory !== pattern)
-        $fatal(1, "LSU column mismatch at TEW %0d, column %0d", 8 << tew, c);
+      for (int n = 0; n <= VME_TILE_EDGE; n++) begin
+        logic [575:0] guarded;
+        int unsigned offset, beats_before, beats_expected;
+        offset = (c + n) % 8;
+        guarded = '1;
+        {tail_word, memory} = guarded;
+        for (int b = 0; b < n * bytes; b++)
+          guarded[(offset+b)*8 +: 8] = pattern[b*8 +: 8];
+        beats_before = gather_beats;
+        transfer(12, tew, 1'b0, tile_count_t'(n), tile_dim_t'(c), 1'b0, offset);
+        beats_expected = n == 0 ? 0 : (tew == EW_32 && n > 8 ? 2 : 1);
+        if (gather_beats - beats_before != beats_expected || {tail_word, memory} !== guarded)
+          $fatal(1, "LSU column mismatch at TEW %0d, column %0d, length %0d", 8 << tew, c, n);
+      end
     end
   endtask
 
@@ -533,6 +547,78 @@ module tb_vme;
     @(negedge clk);
     rst_n = 1'b1;
     repeat (2) @(posedge clk);
+
+    // Delay the VRF write grant to expose overlap across independent banks.
+    // A same-tile V2T must wait for T2V, so release its grant independently.
+    // Distinct banks can exchange both words. Two rows in the same
+    // bank must serialize, even when their physical words differ.
+    for (int trial = 0; trial < 2; trial++) begin
+      mt_t dst;
+      dst = trial == 0 ? 8 : 0;
+      write_tile_row(0, EW_32, pattern32, 1);
+      if (trial == 0) issue_zero(4, dst, EW_32);
+      begin
+        request_t cmd;
+        logic [VME_NR_INFLIGHT-1:0] seen;
+        int reads, writes, overlap;
+        cmd = '0;
+        cmd.op_vme.tss.tile_valid = 1'b1;
+        cmd.op_vme.tss.is_row = 1'b1;
+        cmd.op_vme.tss.index = 1;
+        cmd.op_vme.tew = EW_32;
+        cmd.op_vme.tm = 16;
+        cmd.op_vme.tn = 16;
+        cmd.vl = 16;
+        cmd.id = 1;
+        cmd.use_vd = 1'b1;
+        cmd.vd = 5;
+        @(negedge clk);
+        vrf_rgnt[2] = 1'b0;
+        vrf_wvalid = 1'b0;
+        vme_req_valid = 1'b1;
+        for (int op = 0; op < 2; op++) begin
+          vme_req = cmd;
+          for (int wait_cycle = 0; ; wait_cycle++) begin
+            @(posedge clk);
+            if (vme_req_ready) break;
+            if (wait_cycle == TimeoutCycles) $fatal(1, "Mover request timeout");
+          end
+          @(negedge clk);
+          cmd.id = 2;
+          cmd.use_vd = 1'b0;
+          cmd.use_vs2 = 1'b1;
+          cmd.vs2 = 3;
+          cmd.op_vme.tss.tile_id = dst;
+          cmd.op_vme.tss.index = 12;
+        end
+        vme_req_valid = 1'b0;
+        seen = '0;
+        reads = 0;
+        writes = 0;
+        overlap = 0;
+        for (int cycle = 0; cycle < TimeoutCycles && !(&seen[2:1]); cycle++) begin
+          #1;
+          vrf_rgnt[2] = vrf_re[2];
+          vrf_rvalid[2] = vrf_re[2];
+          vrf_rdata[2] = ~pattern32[vrf_raddr[2][0]*256 +: 256];
+          vrf_wvalid = trial == 0 ? reads != 0 : cycle >= 3;
+          @(posedge clk);
+          if (vrf_re[2] && vrf_rgnt[2]) reads++;
+          if (vrf_we && vrf_wvalid) begin
+            if (vrf_wdata !== pattern32[writes*256 +: 256]) $fatal(1, "T2V data mismatch");
+            writes++;
+            if (i_dut.v2t_acc_wen) overlap++;
+          end
+          if (vme_rsp_valid && vme_rsp_ready) seen[vme_rsp.id] = 1'b1;
+          @(negedge clk);
+        end
+        if (!(&seen[2:1]) || reads != 2 || writes != 2 || overlap != (trial == 0 ? 2 : 0))
+          $fatal(1, "Duplex completion mismatch %b %0d %0d %0d", seen, reads, writes, overlap);
+        vrf_rvalid[2] = 1'b0;
+        vrf_rgnt[2] = 1'b1;
+        read_and_check_tile_row(dst, EW_32, ~pattern32, 12);
+      end
+    end
 
     // The ninth word reuses port zero. Preserve guard bytes on both ends.
     for (int offset = 1; offset < 8; offset++) begin

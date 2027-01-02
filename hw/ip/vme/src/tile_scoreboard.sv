@@ -129,12 +129,20 @@ module tile_scoreboard
     end
   end
 
+  // Compare all retiring IDs in parallel with response arbitration.
+  // A new writer dispatched on the same edge takes precedence below.
+  tile_mask_t writer_done;
+  for (genvar tile = 0; tile < VME_NR_LOGICAL_TILES; tile++) begin : gen_retire
+    logic [VME_NR_COMPLETIONS-1:0] matches_id;
+    for (genvar port = 0; port < VME_NR_COMPLETIONS; port++)
+      assign matches_id[port] = complete_id_i[port] == writer_id_q[tile];
+    assign writer_done[tile] = |(matches_id & complete_valid_i);
+  end
+
   always_comb begin : scoreboard_update
     writer_is_mac_d = writer_is_mac_q;
     writer_id_d = writer_id_q;
-    for (int unsigned tile = 0; tile < VME_NR_LOGICAL_TILES; tile++) begin
-      writer_valid_d[tile] = writer_valid_q[tile] && !completed[writer_id_q[tile]];
-    end
+    writer_valid_d = writer_valid_q & ~writer_done;
 
     if (dispatch_valid_i) begin
       for (int unsigned tile = 0; tile < VME_NR_LOGICAL_TILES; tile++) begin

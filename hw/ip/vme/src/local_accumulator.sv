@@ -25,17 +25,31 @@ module local_accumulator #(
   // Mover.
   input  logic [AccPorts-1:0][AccWordWidth-1:0]   mover_wdata_i,
   input  logic [AccPorts-1:0][AccMaskWidth-1:0]   mover_wen_i,
-  input  logic [GroupAddrW-1:0]                   mover_addr_i,
+  input  logic [GroupAddrW-1:0]                   mover_waddr_i,
+  input  logic [AccDepth/AccPorts-1:0]            mover_rsel_i,
   output logic [AccPorts-1:0][AccWordWidth-1:0]   mover_rdata_o,
   // Tile LSU.
   input  logic [AccPorts-1:0][AccWordWidth-1:0]   tlsu_wdata_i,
   input  logic [AccPorts-1:0][AccMaskWidth-1:0]   tlsu_wen_i,
-  input  logic [GroupAddrW-1:0]                   tlsu_addr_i,
+  input  logic [AccDepth/AccPorts-1:0]            tlsu_sel_i,
   output logic [AccPorts-1:0][AccWordWidth-1:0]   tlsu_rdata_o
 );
 
   logic [AccDepth-1:0][AccWordWidth-1:0] acc_mem;
   logic [AccDepth-1:0] zero_q;
+
+  // Low-phase latches hold the buses and word selects stable throughout
+  // the high phase of the gated byte clocks. Store the inverted payload
+  // so the write mux maps to an AND-OR-invert cell.
+  logic [AccWordWidth-1:0] mac_data;
+  logic [AccPorts-1:0][AccWordWidth-1:0] mover_data, tlsu_data;
+  always_latch begin
+    if (!clk_i) begin
+      mac_data <= mac_wdata_i;
+      mover_data <= mover_wdata_i;
+      tlsu_data <= tlsu_wdata_i;
+    end
+  end
 
   // Each transfer accesses an aligned group. Port p only reaches words
   // p, p + AccPorts, ... . The MAC can access any individual word.
@@ -47,11 +61,11 @@ module local_accumulator #(
     tlsu_rdata_o = '0;
     for (int unsigned word = 0; word < AccDepth; word++) begin
       if (!zero_q[word] && mac_raddr_i == word)
-        mac_rdata_o |= acc_mem[word];
-      if (!zero_q[word] && mover_addr_i == word / AccPorts)
-        mover_rdata_o[word % AccPorts] |= acc_mem[word];
-      if (!zero_q[word] && tlsu_addr_i == word / AccPorts)
-        tlsu_rdata_o[word % AccPorts] |= acc_mem[word];
+        mac_rdata_o |= ~acc_mem[word];
+      if (!zero_q[word] && mover_rsel_i[word / AccPorts])
+        mover_rdata_o[word % AccPorts] |= ~acc_mem[word];
+      if (!zero_q[word] && tlsu_sel_i[word / AccPorts])
+        tlsu_rdata_o[word % AccPorts] |= ~acc_mem[word];
     end
   end
 
@@ -61,8 +75,8 @@ module local_accumulator #(
   for (genvar g = 0; g < AccDepth/AccPorts; g++) begin : gen_write_gate
     logic mac_hit, mover_hit, tlsu_hit;
     assign mac_hit = (|mac_wen_i) && mac_waddr_i / AccPorts == g;
-    assign mover_hit = (|mover_wen_i) && mover_addr_i == g;
-    assign tlsu_hit = (|tlsu_wen_i) && tlsu_addr_i == g;
+    assign mover_hit = (|mover_wen_i) && mover_waddr_i == g;
+    assign tlsu_hit = (|tlsu_wen_i) && tlsu_sel_i[g];
     tc_clk_gating i_group_gate (
       .clk_i,
       .en_i      (mac_hit || mover_hit || tlsu_hit),
@@ -77,8 +91,8 @@ module local_accumulator #(
 
     logic mac_write, mover_write, tlsu_write;
     assign mac_write = (mac_waddr_i == word) && (|mac_wen_i);
-    assign mover_write = (mover_addr_i == Group) && (|mover_wen_i[Port]);
-    assign tlsu_write = (tlsu_addr_i == Group) && (|tlsu_wen_i[Port]);
+    assign mover_write = (mover_waddr_i == Group) && (|mover_wen_i[Port]);
+    assign tlsu_write = tlsu_sel_i[Group] && (|tlsu_wen_i[Port]);
 
     // Clear only the metadata. All producers zero-fill disabled bytes,
     // so the first write can replace the whole word after VTZERO.
@@ -89,27 +103,46 @@ module local_accumulator #(
         zero_q[word] <= clear_i[word];
     end
 
+    // Each physical word belongs to one raw tile. The controller
+    // excludes simultaneous writers to that tile. Select the payload
+    // once per word and use the byte mask only for the storage clocks.
+    logic [AccWordWidth-1:0] data;
+    logic [AccMaskWidth-1:0] write_mask;
+`ifndef SYNTHESIS
+    always @(posedge clk_i) begin
+      if (rst_ni) begin
+        assert ($onehot0({mac_write, mover_write, tlsu_write}))
+          else $fatal(1, "Competing accumulator writers at word %0d", word);
+      end
+    end
+`endif
+    logic sel_mac, sel_mover, sel_tlsu;
+    always_latch begin
+      if (!clk_i) begin
+        sel_mac   <= mac_write;
+        sel_mover <= mover_write;
+        sel_tlsu  <= tlsu_write;
+      end
+    end
+    assign data = ~(({AccWordWidth{sel_tlsu}} & tlsu_data[Port]) |
+                    ({AccWordWidth{sel_mover}} & mover_data[Port]) |
+                    ({AccWordWidth{sel_mac}} & mac_data));
+    assign write_mask = ({AccMaskWidth{tlsu_write}} & tlsu_wen_i[Port]) |
+                        ({AccMaskWidth{mover_write}} & mover_wen_i[Port]) |
+                        ({AccMaskWidth{mac_write}} & mac_wen_i);
     for (genvar b = 0; b < AccMaskWidth; b++) begin : gen_byte
-      // Decode the write priority once per byte for all eight data bits.
-      logic from_tlsu, from_mover, from_mac;
-      logic [7:0] data;
-      assign from_tlsu = tlsu_write && (zero_q[word] || tlsu_wen_i[Port][b]);
-      assign from_mover = !from_tlsu && mover_write && (zero_q[word] || mover_wen_i[Port][b]);
-      assign from_mac = !from_tlsu && !from_mover && mac_write && (zero_q[word] || mac_wen_i[b]);
-      assign data = ({8{from_tlsu}} & tlsu_wdata_i[Port][(b << 3) +: 8]) |
-                    ({8{from_mover}} & mover_wdata_i[Port][(b << 3) +: 8]) |
-                    ({8{from_mac}} & mac_wdata_i[(b << 3) +: 8]);
       // Gate the eight state bits together. The gate holds the byte
       // through idle cycles without a feedback mux on each data bit.
       logic byte_clk;
       tc_clk_gating i_byte_gate (
         .clk_i     (group_clk[Group]),
-        .en_i      (from_tlsu || from_mover || from_mac),
+        .en_i      (write_mask[b] || (zero_q[word] && (mac_write || mover_write || tlsu_write))),
         .test_en_i (1'b0),
         .clk_o     (byte_clk)
       );
-      always_ff @(posedge byte_clk)
-        acc_mem[word][(b << 3) +: 8] <= data;
+      always_latch
+        if (byte_clk)
+          acc_mem[word][(b << 3) +: 8] <= data[(b << 3) +: 8];
     end
   end
 

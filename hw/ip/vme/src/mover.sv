@@ -28,9 +28,13 @@ module mover
   output slice_t                               v2t_slice_o,
   output vrf_addr_t                            v2t_vrf_addr_o,
 
-  output tile_count_t                          start_o,
-  output tile_count_t                          elems_o,
-  output logic                                 second_o,
+  output tile_count_t                          t2v_start_o,
+  output tile_count_t                          v2t_start_o,
+  output tile_count_t                          t2v_elems_o,
+  output tile_count_t                          v2t_elems_o,
+  output logic                                 t2v_second_o,
+  output logic                                 v2t_capture_o,
+  output logic                                 v2t_read_second_o,
   output logic                                 v2t_busy_o,
   output logic                                 v2t_commit_valid_o,
 
@@ -57,6 +61,7 @@ module mover
   logic t2v_busy_q, v2t_busy_q, t2v_last, v2t_last;
   logic t2v_retire, v2t_retire, t2v_advance, v2t_advance;
   logic v2t_capture, v2t_pending_q, v2t_outstanding_q;
+  logic same_bank, v2t_can_write;
 
   // The last element and its last byte are in the same VRF word.
   // Empty slices retire without a read. Their last index is unused.
@@ -65,7 +70,7 @@ module mover
   assign t2v_last = t2v_word_q == t2v_last_q;
   assign v2t_last = v2t_word_q == v2t_last_q;
   assign t2v_commit_valid_o = t2v_busy_q && (t2v_req_q.elems == 0 || (vrf_wvalid_i && t2v_last));
-  assign v2t_commit_valid_o = v2t_busy_q && (v2t_req_q.elems == 0 || (v2t_acc_wen_o && v2t_last));
+  assign v2t_commit_valid_o = v2t_busy_q && (v2t_req_q.elems == 0 || (v2t_can_write && v2t_last));
   assign t2v_retire = t2v_commit_valid_o && t2v_commit_ready_i;
   assign v2t_retire = v2t_commit_valid_o && v2t_commit_ready_i;
   assign t2v_advance = t2v_busy_q && vrf_wvalid_i && !t2v_last && t2v_req_q.elems != 0;
@@ -83,24 +88,31 @@ module mover
 
   // A buffered word can be replaced on the cycle it reaches the accumulator.
   // A grant reserves the slot until the response arrives, possibly immediately.
-  assign v2t_acc_wen_o = v2t_busy_q && v2t_pending_q && !t2v_busy_q;
+  // Serialize accesses to the same group of four raw tile IDs across TEWs.
+  assign same_bank = (t2v_req_q.slice.tile_id / VME_ACC_WORD_BYTES) ==
+                     (v2t_req_q.slice.tile_id / VME_ACC_WORD_BYTES);
+  assign v2t_can_write = v2t_busy_q && v2t_pending_q && !(t2v_busy_q && same_bank);
+  // Keep the final payload pending until its response slot is available.
+  assign v2t_acc_wen_o = v2t_can_write && (!v2t_last || v2t_commit_ready_i);
   assign v2t_vrf_re_o = v2t_busy_q && v2t_req_q.elems != 0 && !v2t_outstanding_q &&
                        (!v2t_pending_q || (v2t_acc_wen_o && !v2t_last));
   assign v2t_capture = v2t_busy_q && v2t_vrf_rvalid_i && (!v2t_pending_q || v2t_acc_wen_o);
   `FF(v2t_outstanding_q, v2t_busy_q && !v2t_vrf_rvalid_i &&
                         (v2t_outstanding_q || v2t_vrf_rgnt_i), 1'b0)
-  `FF(v2t_pending_q, v2t_capture || (v2t_busy_q && v2t_pending_q && t2v_busy_q), 1'b0)
+  `FF(v2t_pending_q, v2t_capture || (v2t_pending_q && !v2t_acc_wen_o), 1'b0)
   // Pending is reset, so the wide payload needs only a load enable.
   `FFLNR(v2t_acc_wdata_o, v2t_vrf_rdata_i, v2t_capture, clk_i)
 
-  // The accumulator accepts one direction per cycle. Tile reads take priority.
-  assign start_o  = t2v_busy_q ? t2v_req_q.vstart : v2t_req_q.vstart;
-  assign elems_o  = t2v_busy_q ? t2v_req_q.elems  : v2t_req_q.elems;
-  assign second_o = t2v_busy_q ? t2v_word_q[0]    : v2t_word_q[0];
-
+  assign t2v_start_o = t2v_req_q.vstart;
+  assign t2v_elems_o = t2v_req_q.elems;
+  assign t2v_second_o = t2v_word_q[0];
+  assign v2t_start_o = v2t_req_q.vstart;
+  assign v2t_elems_o = v2t_req_q.elems;
+  assign v2t_capture_o = v2t_capture;
   // A replacement read addresses the word after the buffered one.
   logic [WordIdxWidth:0] read_idx;
   assign read_idx = {1'b0, v2t_word_q} + v2t_pending_q;
+  assign v2t_read_second_o = read_idx[0];
   assign v2t_vrf_addr_o = (vrf_addr_t'(v2t_req_q.vreg) << $clog2(VME_WORDS_PER_VREG)) +
                           vrf_addr_t'(read_idx);
   assign t2v_vrf_addr_o = (vrf_addr_t'(t2v_req_q.vreg) << $clog2(VME_WORDS_PER_VREG)) +

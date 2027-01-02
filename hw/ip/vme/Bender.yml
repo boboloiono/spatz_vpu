@@ -27,5 +27,6 @@ sources:
   - target: vme_test
     files:
       - test/tb_vme.sv
+      - test/tb_tile_lsu_banks.sv
       - test/tb_vme_scoreboard.sv
       - test/tb_tile_address_decoder.sv
