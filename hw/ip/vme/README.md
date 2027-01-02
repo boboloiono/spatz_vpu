@@ -140,6 +140,44 @@ to −3.2488 ns, while TNS worsens from −30,795.4 to −32,269.1 ns. The
 worst FMA endpoint loses 118.2 ps. The shared multiplier configuration
 still has the smallest area. Keep the shared operand variant experimental.
 
+### Placement-aware timing at 0.95 GHz
+
+Use the integrated electrical flow with `VME_PLACE=1` and
+`VME_ENDPOINT_REPORT=1` before running `repair.sh`. OpenROAD places the
+pins on metal3 and metal4, spreads cells at target density 0.76 and
+repairs signal nets using placement RC before detailed placement. Run
+`python3 "$ip/synth/setup_groups.py"` in the build directory to classify
+the failing endpoints. The following results use the first legal placement
+(`placed.odb`) for both configurations.
+
+| Metric | Shared | Private |
+| --- | ---: | ---: |
+| Cell area (µm²) | 1,462,973 | 1,675,294 |
+| Setup WNS (ns) | −3.4986 | −3.4498 |
+| Setup TNS (ns) | −39,475.8750 | −35,811.8594 |
+| Hold slack (ns) | +0.0688 | +0.0689 |
+| Failing setup endpoints | 32,039 | 35,413 |
+| Accumulator byte gate slack (ns) | −0.4155 | −0.5834 |
+| VRF write data slack (ns) | −0.3814 | −0.4968 |
+| Tile LSU data slack (ns) | −0.2624 | −0.2433 |
+| Capacitance violations | 53 | 0 |
+
+Both placements pass the fanout and slew checks. The shared placement
+exceeds the worst load limit by 2.17 fF. To isolate residual control
+outputs and legalize again, run the following in the shared build.
+
+```sh
+export VME_SYNTH_DIR="$ip/synth"
+openroad -threads 1 -no_init -exit "$VME_SYNTH_DIR/refine.tcl"
+```
+
+The second legalization adds 53 buffers and leaves `refined.rpt` empty.
+The shared design occupies 1,463,071 µm². Setup WNS and hold slack are
+unchanged and TNS is −39,478.9375 ns. Both designs still fail setup,
+including accumulator control and readout paths outside the arithmetic
+units. The estimates use ideal clocks and placement RC. Clock-tree
+synthesis and routing are still required for signoff.
+
 ### Optional private MAC timing configuration
 
 Define `VME_PRIVATE_MAC` for RTL elaboration to use the existing input,

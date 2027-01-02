@@ -22,12 +22,18 @@ report_design_area
 repair_design
 if {$top eq "vme" && [info exists ::env(VME_SIZE_CONTROL)] && $::env(VME_SIZE_CONTROL) eq "1"} {
   source [file join $::env(VME_SYNTH_DIR) size_control.tcl]
-  if {[info exists ::env(VME_BUFFER_RESET)] && $::env(VME_BUFFER_RESET) eq "1"} {
+  # Placement performs its own RC-aware repair after cell spreading.
+  if {[info exists ::env(VME_BUFFER_RESET)] && $::env(VME_BUFFER_RESET) eq "1" &&
+      (![info exists ::env(VME_PLACE)] || $::env(VME_PLACE) ne "1")} {
     source [file join $::env(VME_SYNTH_DIR) repair_loads.tcl]
   }
 }
 set_wire_rc -signal -layer metal3
 report_design_area
+if {[info exists ::env(VME_PLACE)] && $::env(VME_PLACE) eq "1"} {
+  source [file join $::env(VME_SYNTH_DIR) place.tcl]
+  report_design_area
+}
 set latch_types {DLL DLH CLKGATETST}
 if {$top eq "tile_lsu"} { set latch_types {} }
 foreach cell $latch_types {

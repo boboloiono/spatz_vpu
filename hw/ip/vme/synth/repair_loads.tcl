@@ -12,6 +12,14 @@ while {[gets $fp line] >= 0} {
     set buf load_buf$inst
     set stub load_stub$inst
     make_instance $buf BUF_X4
+    set block [ord::get_db_block]
+    set driver [$block findInst $inst]
+    if {[$driver isPlaced]} {
+      set added [$block findInst $buf]
+      lassign [$driver getLocation] x y
+      $added setLocation $x $y
+      $added setPlacementStatus PLACED
+    }
     make_net $stub
     disconnect_pin $net $pin
     connect_pin $stub $pin
