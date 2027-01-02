@@ -178,6 +178,62 @@ including accumulator control and readout paths outside the arithmetic
 units. The estimates use ideal clocks and placement RC. Clock-tree
 synthesis and routing are still required for signoff.
 
+### Projection activity and energy model
+
+The workload projects eight batches of 16 points onto 16 directions with
+two FP16 products per output. Each implementation completed 4,096 MACs
+in 882 cycles with zero incorrect outputs. The projection uses column
+stores. It spends only 32 cycles accepting compute beats.
+
+| RTL clock | Shared rising edges | Private rising edges |
+| --- | ---: | ---: |
+| Operand capture | 32 | 32 |
+| FPU | 64 | 64 |
+| FP32 FMA | 0 | 0 |
+| FP16 SDOTP | 40 | 48 |
+| Shared result | 32 | 0 |
+
+The following estimates use the same first legal placements as the timing table.
+
+| MAC | Internal (mW) | Switching (mW) | Leakage (mW) | Total (mW) | pJ/MAC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shared | 316.51 | 254.09 | 35.59 | 606.19 | 137.40 |
+| Private | 154.55 | 112.42 | 40.32 | 307.29 | 69.65 |
+
+The private configuration uses 49.3% less estimated energy per MAC in this
+projection. Combinational cells account for most of the difference.
+
+Power uses Nangate45 typical cells with an ideal 0.95 GHz clock. The
+estimate includes leakage. Energy per MAC is total power in watts times
+882 cycles divided by 950 MHz and 4,096 MACs. The clock rate is a modeling
+assumption. Neither build closes setup at that frequency.
+
+Capture only the VME ports and compute clocks with Questa. In this example
+`$vme` names the VME core instance. Select the same workload window in both
+traces and use the trace timescale for the start tick and period.
+
+```tcl
+vcd file activity.vcd
+vcd add -ports $vme/*
+vcd add $vme/i_compute_array/*clk*
+```
+
+From each placed build directory run the following commands.
+
+```sh
+python3 "$ip/synth/activity.py" activity.vcd --start 16500000 --period 1000 --cycles 882 > activity.tcl
+openroad -threads 1 -no_init -exit "$ip/synth/power.tcl"
+```
+
+The projection trace uses 1 ps ticks. The window encloses the VME requests
+and has the same duration as the software counter. All 1,427 non-clock
+input bits receive activity and duty constraints. Unknown values are
+modeled as zero. The trace contains 668,192,000 unknown input bit-ticks
+including inactive data buses. The model sets MAC clock-enable duty from
+observed clock pulses and propagates internal activity statistically.
+Enable transitions and clock-tree power are excluded. Use timed gate-level
+activity and routed parasitics to validate the energy ranking.
+
 ### Optional private MAC timing configuration
 
 Define `VME_PRIVATE_MAC` for RTL elaboration to use the existing input,
