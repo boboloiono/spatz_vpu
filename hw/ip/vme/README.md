@@ -117,6 +117,29 @@ The flow writes the remaining electrical violations to `electrical.rpt`.
 Both configurations meet the pre-placement fanout, capacitance and slew
 limits. The following baseline tables use the original unbuffered reset.
 
+### Shared operand register experiment
+
+The four-stage array can share row and column input registers while retaining
+private multipliers and result registers. To reproduce the experiment, start
+in a fresh build directory with `ip` set to the absolute VME IP directory.
+Use the same integrated electrical repair options as above.
+
+```sh
+cp -R "$ip/src" experimental
+export VME_SRC="$PWD/experimental" VME_PRIVATE_MAC=0 VME_BUFFER_RESET=1
+sed -i "s/SharedProduct = EnableFMA32 .*;/SharedProduct = 1'b0;/" experimental/compute_array.sv
+export VME_TOP=vme FLOW=timing VME_LEAF_LOADS=1 VME_SPLIT_BRANCHES=1 VME_SIZE_CONTROL=1
+bash "$ip/synth/run.sh" "$deps" "$lib"
+bash "$ip/synth/repair.sh" "$NANGATE45_LEF"
+```
+
+The mixed-format test matched 77,711 active results over 1,803 beats.
+After pre-placement repair the array and controller occupy 1,506,234 µm²,
+4.82% less than the private configuration. Setup WNS improves by 20.6 ps
+to −3.2488 ns, while TNS worsens from −30,795.4 to −32,269.1 ns. The
+worst FMA endpoint loses 118.2 ps. The shared multiplier configuration
+still has the smallest area. Keep the shared operand variant experimental.
+
 ### Optional private MAC timing configuration
 
 Define `VME_PRIVATE_MAC` for RTL elaboration to use the existing input,
